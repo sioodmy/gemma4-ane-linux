@@ -1,0 +1,11 @@
+build/
+models/*.gguf
+models/*.litertlm
+models/*.safetensors
+*.o
+*.so
+*.a
+*.hwx
+__pycache__/
+*.pyc
+.DS_Store
