@@ -402,6 +402,28 @@ static inline void convert_f32_to_f16_32(const float *src, uint16_t out[32]) {
     }
 }
 
+/* Dequantize 32 elements at offset `sub` (0..7) inside a 256-elem Q6_K block to FP16 */
+static inline void dequant_q6_k_slice32_to_f16(const ane_q6_k_block_t *blk, int sub, uint16_t out[32]) {
+    float d = fp16_to_fp32_scalar(blk->d);
+    int half = sub >> 2;          /* 0 or 1 */
+    int qseg = sub & 3;           /* 0..3 -> y+0, y+32, y+64, y+96 */
+    const uint8_t *ql = blk->ql + half * 64 + ((qseg & 1) ? 32 : 0);
+    const uint8_t *qh = blk->qh + half * 32;
+    const int8_t  *sc = blk->scales + half * 8 + qseg * 2;
+    int qh_shift = qseg * 2;
+    int ql_shift = (qseg >= 2) ? 4 : 0;
+    float ds0 = d * (float)sc[0];
+    float ds1 = d * (float)sc[1];
+    for (int l = 0; l < 16; l++) {
+        int q0 = (int)(((ql[l] >> ql_shift) & 0x0Fu) | (((qh[l] >> qh_shift) & 3u) << 4)) - 32;
+        out[l] = fp32_to_fp16_scalar(ds0 * (float)q0);
+    }
+    for (int l = 16; l < 32; l++) {
+        int q1 = (int)(((ql[l] >> ql_shift) & 0x0Fu) | (((qh[l] >> qh_shift) & 3u) << 4)) - 32;
+        out[l] = fp32_to_fp16_scalar(ds1 * (float)q1);
+    }
+}
+
 /*
  * Pack a single (<=512, <=512) tile starting at (row0, col0) of weight matrix
  * W[M, K] into an ANE 512 KB FP16 DMA blob.
@@ -570,6 +592,52 @@ void ane_h13_pack_tile_512(uint16_t *dst_blob_fp16,
                         transpose_8x8_u16(&tmp[br * 32 + bc], 32, &out_blk[bc * 32 + br], 32);
             }
             if (n_cb < 16) memset(staged + (size_t)n_cb * 1024u, 0, (size_t)(16 - n_cb) * 1024u * sizeof(uint16_t));
+            memcpy(tile_dst, staged, sizeof(staged));
+        }
+        return;
+    }
+
+    /* Fast path: Q6_K tile (LFM3 tied token_embd / lm_head!) */
+    if (wtype == ANE_WT_Q6_K && (col0 & 31) == 0 && (K & 255) == 0) {
+        const ane_q6_k_block_t *blocks = (const ane_q6_k_block_t *)W;
+        const int blocks_per_row = K >> 8;
+        const int cb0 = col0 >> 5;
+
+        for (int t = 0; t < 16; t++) {
+            uint16_t *tile_dst = dst_blob_fp16 + (size_t)t * 16384u;
+            const int r_base = t * 32;
+            if (r_base >= rows_avail) {
+                memset(tile_dst, 0, 16384u * sizeof(uint16_t));
+                continue;
+            }
+            const int r_cnt = (rows_avail - r_base < 32) ? (rows_avail - r_base) : 32;
+
+            for (int cb = 0; cb < n_cb; cb++) {
+                const int col_rem = cols_avail - cb * 32;
+                const int full_cb = (col_rem >= 32);
+                const int gcb = cb0 + cb;
+                const int blk_idx = gcb >> 3;
+                const int sub_idx = gcb & 7;
+                for (int r = 0; r < r_cnt; r++) {
+                    const ane_q6_k_block_t *b = &blocks[(size_t)(row0 + r_base + r) * blocks_per_row + blk_idx];
+                    dequant_q6_k_slice32_to_f16(b, sub_idx, &tmp[r * 32]);
+                    if (!full_cb) {
+                        memset(&tmp[r * 32 + col_rem], 0, (size_t)(32 - col_rem) * sizeof(uint16_t));
+                    }
+                }
+                if (r_cnt < 32) {
+                    memset(&tmp[r_cnt * 32], 0, (size_t)(32 - r_cnt) * 32 * sizeof(uint16_t));
+                }
+                uint16_t *out_blk = staged + (size_t)cb * 1024u;
+                for (int br = 0; br < 32; br += 8) {
+                    for (int bc = 0; bc < 32; bc += 8) {
+                        transpose_8x8_u16(&tmp[br * 32 + bc], 32, &out_blk[bc * 32 + br], 32);
+                    }
+                }
+            }
+            if (n_cb < 16) {
+                memset(staged + (size_t)n_cb * 1024u, 0, (size_t)(16 - n_cb) * 1024u * sizeof(uint16_t));
+            }
             memcpy(tile_dst, staged, sizeof(staged));
         }
         return;

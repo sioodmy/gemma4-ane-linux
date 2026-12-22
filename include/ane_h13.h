@@ -41,12 +41,21 @@ typedef struct __attribute__((packed)) {
     int8_t   qs[32]; /* 32 x int8 */
 } ane_q8_0_block_t;
 
+/* Q6_K block (matches GGML_TYPE_Q6_K exactly: 210 bytes for 256 elements) */
+typedef struct __attribute__((packed)) {
+    uint8_t  ql[128];
+    uint8_t  qh[64];
+    int8_t   scales[16];
+    uint16_t d;
+} ane_q6_k_block_t;
+
 typedef enum {
     ANE_WT_F16  = 0,
     ANE_WT_F32  = 1,
     ANE_WT_BF16 = 2,
     ANE_WT_Q4_0 = 3,
     ANE_WT_Q8_0 = 4,
+    ANE_WT_Q6_K = 5,
 } ane_weight_type_t;
 
 typedef struct ane_h13_ctx ane_h13_ctx_t;

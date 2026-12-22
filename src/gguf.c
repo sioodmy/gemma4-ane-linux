@@ -289,6 +289,7 @@ size_t ggml_row_bytes(ggml_type_t type, int K) {
         case GGML_TYPE_BF16: return (size_t)K * 2u;
         case GGML_TYPE_Q4_0: return (size_t)(K / 32) * 18u;
         case GGML_TYPE_Q8_0: return (size_t)(K / 32) * 34u;
+        case GGML_TYPE_Q6_K: return (size_t)(K / 256) * 210u;
         default: return 0;
     }
 }
@@ -347,6 +348,37 @@ int ggml_dequant_row_f32(const void *src, ggml_type_t type, int K, float *dst) {
             const int8_t *qs = (const int8_t *)(p + 2);
             float *out = dst + b * 32;
             for (int i = 0; i < 32; i++) out[i] = (float)qs[i] * d;
+        }
+        return 0;
+    }
+    if (type == GGML_TYPE_Q6_K) {
+        const uint8_t *p = (const uint8_t *)src;
+        int nb = K / 256;
+        for (int b = 0; b < nb; b++, p += 210) {
+            const uint8_t *ql = p;
+            const uint8_t *qh = p + 128;
+            const int8_t  *sc = (const int8_t *)(p + 192);
+            uint16_t d16;
+            memcpy(&d16, p + 208, 2);
+            float d = fp16_to_f32(d16);
+            float *y = dst + b * 256;
+            for (int n = 0; n < 256; n += 128) {
+                for (int l = 0; l < 32; l++) {
+                    int is = l / 16;
+                    int q1 = (int)((ql[l +  0] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                    int q2 = (int)((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                    int q3 = (int)((ql[l +  0] >> 4)    | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                    int q4 = (int)((ql[l + 32] >> 4)    | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                    y[l +  0] = d * (float)sc[is + 0] * (float)q1;
+                    y[l + 32] = d * (float)sc[is + 2] * (float)q2;
+                    y[l + 64] = d * (float)sc[is + 4] * (float)q3;
+                    y[l + 96] = d * (float)sc[is + 6] * (float)q4;
+                }
+                y  += 128;
+                ql += 64;
+                qh += 32;
+                sc += 8;
+            }
         }
         return 0;
     }

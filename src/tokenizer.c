@@ -30,6 +30,7 @@ struct tokenizer {
     int           bos_id;
     int           eos_id;
     int           eot_id;
+    int           is_gpt2;
     tok_entry_t  *entries;
     ht_slot_t    *tok_ht;
     uint32_t      tok_ht_mask;
@@ -37,7 +38,62 @@ struct tokenizer {
     uint32_t      merge_ht_mask;
     int           has_merges;
     int32_t       byte_tokens[256];
+    uint16_t      b2u[256];
+    int16_t       u2b[512];
 };
+
+static void init_gpt2_byte_maps(uint16_t b2u[256], int16_t u2b[512]) {
+    for (int i = 0; i < 512; i++) u2b[i] = -1;
+    uint8_t used[256] = {0};
+    for (int b = 0x21; b <= 0x7E; b++) { b2u[b] = (uint16_t)b; u2b[b] = (int16_t)b; used[b] = 1; }
+    for (int b = 0xA1; b <= 0xAC; b++) { b2u[b] = (uint16_t)b; u2b[b] = (int16_t)b; used[b] = 1; }
+    for (int b = 0xAE; b <= 0xFF; b++) { b2u[b] = (uint16_t)b; u2b[b] = (int16_t)b; used[b] = 1; }
+    int n = 0;
+    for (int b = 0; b < 256; b++) {
+        if (!used[b]) {
+            uint16_t cp = (uint16_t)(256 + n++);
+            b2u[b] = cp;
+            u2b[cp] = (int16_t)b;
+        }
+    }
+}
+
+static int encode_utf8_cp(uint32_t cp, char *out) {
+    if (cp < 0x80u) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800u) {
+        out[0] = (char)(0xC0u | (cp >> 6));
+        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    return 0;
+}
+
+static uint32_t decode_utf8_cp(const char *s, size_t rem, size_t *consumed) {
+    unsigned char c0 = (unsigned char)s[0];
+    if (c0 < 0x80u) { *consumed = 1; return c0; }
+    if ((c0 & 0xE0u) == 0xC0u && rem >= 2) {
+        *consumed = 2;
+        return ((uint32_t)(c0 & 0x1Fu) << 6) | ((uint32_t)(unsigned char)s[1] & 0x3Fu);
+    }
+    if ((c0 & 0xF0u) == 0xE0u && rem >= 3) {
+        *consumed = 3;
+        return ((uint32_t)(c0 & 0x0Fu) << 12) |
+               (((uint32_t)(unsigned char)s[1] & 0x3Fu) << 6) |
+               ((uint32_t)(unsigned char)s[2] & 0x3Fu);
+    }
+    if ((c0 & 0xF8u) == 0xF0u && rem >= 4) {
+        *consumed = 4;
+        return ((uint32_t)(c0 & 0x07u) << 18) |
+               (((uint32_t)(unsigned char)s[1] & 0x3Fu) << 12) |
+               (((uint32_t)(unsigned char)s[2] & 0x3Fu) << 6) |
+               ((uint32_t)(unsigned char)s[3] & 0x3Fu);
+    }
+    *consumed = 1;
+    return c0;
+}
 
 static uint64_t fnv1a(const char *s, size_t len) {
     uint64_t h = 14695981039346656037ULL;
@@ -103,6 +159,12 @@ tokenizer_t *tokenizer_create(const gguf_file_t *gguf) {
     tok->bos_id = (int)gguf_kv_u64(gguf, "tokenizer.ggml.bos_token_id", 2);
     tok->eos_id = (int)gguf_kv_u64(gguf, "tokenizer.ggml.eos_token_id", 1);
     tok->eot_id = 106;
+    init_gpt2_byte_maps(tok->b2u, tok->u2b);
+    const gguf_kv_t *kv_model = gguf_find_kv(gguf, "tokenizer.ggml.model");
+    if (kv_model && kv_model->type == GGUF_TYPE_STRING &&
+        kv_model->v.str.len == 4 && memcmp(kv_model->v.str.data, "gpt2", 4) == 0) {
+        tok->is_gpt2 = 1;
+    }
     tok->entries = (tok_entry_t *)calloc((size_t)n, sizeof(tok_entry_t));
     for (int i = 0; i < 256; i++) tok->byte_tokens[i] = -1;
 
@@ -150,8 +212,10 @@ tokenizer_t *tokenizer_create(const gguf_file_t *gguf) {
         for (int i = 0; i < n; i++) tok->entries[i].type = tt[i];
     }
 
+    int im_end = tokenizer_find_token(tok, "<|im_end|>", 10);
     int turn_end = tokenizer_find_token(tok, "<turn|>", 7);
-    if (turn_end >= 0) tok->eot_id = turn_end;
+    if (im_end >= 0) tok->eot_id = im_end;
+    else if (turn_end >= 0) tok->eot_id = turn_end;
 
     /* Load BPE merges if present */
     const gguf_kv_t *kv_merges = gguf_find_kv(gguf, "tokenizer.ggml.merges");
@@ -213,40 +277,56 @@ static size_t utf8_char_len(unsigned char c) {
     return 1;
 }
 
-/* Encode a plain text chunk (no special tokens) using SentencePiece space + BPE merges. */
+/* Encode a plain text chunk (no special tokens) using either GPT-2 byte-level BPE
+ * or Gemma 4 SentencePiece-BPE. */
 static int encode_plain(const tokenizer_t *tok, const char *s, size_t len,
                         int32_t *out, int max_out) {
     if (len == 0) return 0;
 
-    /* Replace ASCII ' ' with U+2581 (▁) as Gemma 4 SentencePiece-BPE expects */
-    size_t cap = len * 3 + 16;
-    char *norm = (char *)malloc(cap);
+    char *norm = NULL;
     size_t nlen = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (s[i] == ' ') {
-            memcpy(norm + nlen, SP_SPACE, 3);
-            nlen += 3;
-        } else {
-            norm[nlen++] = s[i];
-        }
-    }
-
-    /* Split into initial UTF-8 character tokens (or byte fallback) */
-    int32_t *syms = (int32_t *)malloc((nlen + 4) * sizeof(int32_t));
+    int32_t *syms = NULL;
     int nsyms = 0;
-    for (size_t i = 0; i < nlen; ) {
-        size_t cl = utf8_char_len((unsigned char)norm[i]);
-        if (i + cl > nlen) cl = nlen - i;
-        int id = tokenizer_find_token(tok, norm + i, cl);
-        if (id >= 0) {
-            syms[nsyms++] = id;
-        } else {
-            for (size_t b = 0; b < cl; b++) {
-                int bid = tok->byte_tokens[(unsigned char)norm[i + b]];
-                if (bid >= 0) syms[nsyms++] = bid;
+
+    if (tok->is_gpt2) {
+        /* GPT-2 byte-level BPE: map every raw byte -> Unicode char token */
+        syms = (int32_t *)malloc((len + 4) * sizeof(int32_t));
+        for (size_t i = 0; i < len; i++) {
+            uint16_t cp = tok->b2u[(unsigned char)s[i]];
+            char u[4];
+            int ul = encode_utf8_cp(cp, u);
+            int id = tokenizer_find_token(tok, u, (size_t)ul);
+            if (id >= 0) syms[nsyms++] = id;
+        }
+    } else {
+        /* Replace ASCII ' ' with U+2581 (▁) as Gemma 4 SentencePiece-BPE expects */
+        size_t cap = len * 3 + 16;
+        norm = (char *)malloc(cap);
+        for (size_t i = 0; i < len; i++) {
+            if (s[i] == ' ') {
+                memcpy(norm + nlen, SP_SPACE, 3);
+                nlen += 3;
+            } else {
+                norm[nlen++] = s[i];
             }
         }
-        i += cl;
+
+        /* Split into initial UTF-8 character tokens (or byte fallback) */
+        syms = (int32_t *)malloc((nlen + 4) * sizeof(int32_t));
+        for (size_t i = 0; i < nlen; ) {
+            size_t cl = utf8_char_len((unsigned char)norm[i]);
+            if (i + cl > nlen) cl = nlen - i;
+            int id = tokenizer_find_token(tok, norm + i, cl);
+            if (id >= 0) {
+                syms[nsyms++] = id;
+            } else {
+                for (size_t b = 0; b < cl; b++) {
+                    int bid = tok->byte_tokens[(unsigned char)norm[i + b]];
+                    if (bid >= 0) syms[nsyms++] = bid;
+                }
+            }
+            i += cl;
+        }
     }
 
     /* Iteratively apply highest-priority BPE merge (or highest score merge) */
@@ -300,9 +380,12 @@ static int encode_plain(const tokenizer_t *tok, const char *s, size_t len,
     return count;
 }
 
-/* Recognize common Gemma 4 control tokens inline when encoding chat prompts */
+/* Recognize common Gemma 4 & LFM3 control tokens inline when encoding chat prompts */
 static const char *SPECIAL_TOKS[] = {
-    "<bos>", "<eos>", "<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|think|>", NULL
+    "<bos>", "<eos>", "<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|think|>",
+    "<|startoftext|>", "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+    "<think>", "</think>", "<|pad|>", "<|fim_pre|>", "<|fim_mid|>", "<|fim_suf|>",
+    NULL
 };
 
 int tokenizer_encode(const tokenizer_t *tok, const char *text,
@@ -370,6 +453,23 @@ int tokenizer_decode_token(const tokenizer_t *tok, int32_t id,
     }
 
     size_t out = 0;
+    if (tok->is_gpt2) {
+        for (uint32_t i = 0; i < e->len && out + 1 < buf_cap; ) {
+            size_t consumed = 1;
+            uint32_t cp = decode_utf8_cp(e->str + i, e->len - i, &consumed);
+            if (cp < 512u && tok->u2b[cp] >= 0) {
+                buf[out++] = (char)(uint8_t)tok->u2b[cp];
+            } else {
+                for (size_t k = 0; k < consumed && out + 1 < buf_cap; k++) {
+                    buf[out++] = e->str[i + k];
+                }
+            }
+            i += (uint32_t)consumed;
+        }
+        buf[out] = '\0';
+        return (int)out;
+    }
+
     for (uint32_t i = 0; i < e->len && out + 1 < buf_cap; ) {
         if (i + 3 <= e->len && memcmp(e->str + i, SP_SPACE, 3) == 0) {
             buf[out++] = ' ';
