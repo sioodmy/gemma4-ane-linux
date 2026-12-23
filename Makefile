@@ -4,9 +4,15 @@ LDFLAGS := -lpthread -lm
 
 CORE_SRCS := src/ane_h13.c src/gguf.c src/tokenizer.c src/gemma4_ane.c src/ane_hwx_replay.c
 
-.PHONY: all clean download-model
+.PHONY: all clean download-model chat web-chat
 
 all: build/gemma4-ane build/ane_bench build/gguf_inspect build/ane_hwx_run build/libLiteRtCoreAiLinux.so build/test_litert_shim
+
+chat: build/gemma4-ane
+	./build/gemma4-ane --chat --backend cpu -m models/gemma-4-E2B-it-Q4_0.gguf
+
+web-chat: build/gemma4-ane
+	python3 chat/server.py --bin build/gemma4-ane --model models/gemma-4-E2B-it-Q4_0.gguf --backend cpu
 
 download-model:
 	mkdir -p models

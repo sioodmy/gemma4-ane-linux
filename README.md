@@ -176,6 +176,28 @@ make download-model   # downloads ggml-org/gemma-4-E2B-it-GGUF (Q4_0, 2.84 GB)
 ./build/ane_hwx_run /path/to/chunk_L0_4.hwx 20
 ```
 
+### Interactive Test Chat (CLI & Web UI) & Nix Tooling
+
+Both chat interfaces keep the model resident in RAM and default to **`--backend cpu`** (currently the fastest live-answering backend at ~13.7 tok/s warm on M1, since the stripped `.hwx` templates in `hwx-kit/kit/` await real LUT6 weight injection). You can switch live between `cpu`, `hybrid`, and `ane` at any time.
+
+```bash
+# Terminal multi-turn streaming chat (commands: /reset /backend /think /temp /max /stats /quit)
+make chat
+# or directly:
+./build/gemma4-ane --chat --backend cpu -m models/gemma-4-E2B-it-Q4_0.gguf
+
+# Zero-dependency local SSE web chat (http://127.0.0.1:8088)
+nix develop -c make web-chat
+# or directly via Nix flakes:
+nix run .#chat            # CLI chat
+nix run .#web-chat        # Web chat (uses ./models/gemma-4-E2B-it-Q4_0.gguf or $GEMMA4_MODEL)
+nix run .#bench           # H13 ANE GEMM benchmark
+nix build                 # Build all binaries into ./result/
+
+# Non-flake shell
+nix-shell
+```
+
 ### One-Time macOS H13G Template Build (Optional Maintainer Step)
 
 ```bash
@@ -222,7 +244,11 @@ Fused H13G `.hwx` execution eliminates both bottlenecks: weights remain permanen
 
 ```text
 .
-├── Makefile                        # Build rules for runtime, benchmarks, and LiteRT shim
+├── Makefile                        # Build rules for runtime, benchmarks, chat, and LiteRT shim
+├── flake.nix / shell.nix           # Nix flake apps (chat, web-chat, bench) and devShell
+├── chat/
+│   ├── server.py                   # Zero-dependency SSE web server wrapping gemma4-ane --stdio
+│   └── index.html                  # Minimal light/dark web chat UI with live backend switching
 ├── include/
 │   ├── ane_h13.h                   # H13 512×512 FP16 tiled GEMM engine API
 │   ├── ane_hwx_replay.h            # H13G Mach-O .hwx loader & status.json surface transport API

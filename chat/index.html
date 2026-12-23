@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gemma 4 E2B — Test Chat</title>
+<style>
+:root { color-scheme: light dark; font: 16px/1.5 system-ui, -apple-system, sans-serif; }
+body { max-inline-size: 46rem; margin: 2.5rem auto; padding: 0 1.25rem 3rem; }
+header { display: flex; align-items: baseline; flex-wrap: wrap; gap: .5rem 1rem; margin-bottom: .5rem; }
+h1 { margin: 0; font-size: 1.6rem; }
+.meta { font-size: .88rem; opacity: .75; }
+.note { font-size: .85rem; opacity: .75; margin: 0 0 1rem; padding-bottom: .75rem; border-block-end: 1px solid GrayText; }
+.toolbar { display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; margin-bottom: 1rem; font-size: .9rem; }
+.toolbar label { display: inline-flex; align-items: center; gap: .35rem; }
+select, input[type="number"] { font: inherit; padding: .25rem .4rem; }
+input[type="number"] { inline-size: 4.5rem; }
+article { border-block-end: 1px solid color-mix(in srgb, GrayText 40%, transparent); padding: .9rem 0; }
+article strong { font-size: .9rem; opacity: .85; }
+article p { margin: .35rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.stats { display: block; margin-top: .35rem; font-size: .78rem; opacity: .68; font-variant-numeric: tabular-nums; }
+form { display: grid; gap: .6rem; margin-top: 1.25rem; }
+textarea, button { font: inherit; padding: .6rem .75rem; }
+textarea { resize: vertical; }
+.controls { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+output { font-size: .88rem; opacity: .8; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Gemma 4 E2B</h1>
+  <span class="meta" id="engine-label">Apple M1 Asahi Linux</span>
+</header>
+<p class="note">
+  Domyślny backend: <strong>cpu (NEON)</strong> — obecnie najszybszy działający (~13.7 tok/s warm vs ~1.7 hybrid / ~1.5 ane).
+  Szablony H13G <code>.hwx</code> w <code>hwx-kit/kit/</code> czekają jeszcze na wstrzyknięcie prawdziwych wag LUT6.
+</p>
+
+<div class="toolbar">
+  <label>Backend
+    <select id="backend">
+      <option value="cpu">cpu — NEON (najszybszy)</option>
+      <option value="hybrid">hybrid — 35L ANE + NEON head</option>
+      <option value="ane">ane — 100% H13 tiled</option>
+    </select>
+  </label>
+  <label>Temp
+    <input id="temp" type="number" min="0" max="2" step="0.1" value="0.0">
+  </label>
+  <label>Max tok
+    <input id="max-new" type="number" min="1" max="1024" step="16" value="256">
+  </label>
+  <label><input id="think" type="checkbox"> think</label>
+  <span class="meta" id="kv-info">kv 0/2048</span>
+</div>
+
+<section id="conversation" aria-label="Rozmowa" aria-live="polite"></section>
+
+<form id="chat">
+  <label for="message">Wiadomość</label>
+  <textarea id="message" rows="3" required placeholder="Np. Jaka jest stolica Polski? Odpowiedz jednym krótkim zdaniem."></textarea>
+  <div class="controls">
+    <button id="send" type="submit">Wyślij</button>
+    <button id="clear" type="button">Nowa rozmowa</button>
+    <output id="status"></output>
+  </div>
+</form>
+
+<script>
+const form = document.querySelector('#chat');
+const conversation = document.querySelector('#conversation');
+const input = document.querySelector('#message');
+const status = document.querySelector('#status');
+const send = document.querySelector('#send');
+const clearBtn = document.querySelector('#clear');
+const backendSel = document.querySelector('#backend');
+const tempInput = document.querySelector('#temp');
+const maxInput = document.querySelector('#max-new');
+const thinkInput = document.querySelector('#think');
+const engineLabel = document.querySelector('#engine-label');
+const kvInfo = document.querySelector('#kv-info');
+
+let busy = false;
+
+function setBusy(state) {
+  busy = state;
+  send.disabled = state;
+  clearBtn.disabled = state;
+  input.disabled = state;
+  backendSel.disabled = state;
+  thinkInput.disabled = state;
+}
+
+function updateMeta(data) {
+  if (data.backend) backendSel.value = data.backend;
+  if (data.backend_label) engineLabel.textContent = data.backend_label;
+  if (typeof data.kv_pos === 'number' && typeof data.max_ctx === 'number') {
+    kvInfo.textContent = `kv ${data.kv_pos}/${data.max_ctx}`;
+  }
+}
+
+function addMsg(role, text = '') {
+  const article = document.createElement('article');
+  const name = document.createElement('strong');
+  const body = document.createElement('p');
+  const stats = document.createElement('span');
+  name.textContent = role;
+  body.textContent = text;
+  stats.className = 'stats';
+  article.append(name, body, stats);
+  conversation.append(article);
+  return { article, body, stats };
+}
+
+async function refreshStatus() {
+  try {
+    const res = await fetch('/api/status');
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'status error');
+    updateMeta(data);
+  } catch (err) {
+    status.textContent = err.message;
+  }
+}
+
+async function resetConversation(message = '') {
+  setBusy(true);
+  try {
+    const res = await fetch('/api/reset', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'reset error');
+    conversation.replaceChildren();
+    updateMeta(data);
+    status.textContent = message;
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    setBusy(false);
+    input.focus();
+  }
+}
+
+backendSel.addEventListener('change', async () => {
+  const target = backendSel.value;
+  setBusy(true);
+  status.textContent = `Przełączanie na ${target}…`;
+  try {
+    const res = await fetch('/api/backend', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backend: target }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'backend error');
+    conversation.replaceChildren();
+    updateMeta(data);
+    status.textContent = `Gotowy: ${data.backend} (${(data.load_ms || 0).toFixed(0)} ms)`;
+  } catch (err) {
+    status.textContent = err.message;
+    await refreshStatus();
+  } finally {
+    setBusy(false);
+    input.focus();
+  }
+});
+
+thinkInput.addEventListener('change', () => {
+  resetConversation(`think=${thinkInput.checked ? 'on' : 'off'} (historia wyczyszczona)`);
+});
+
+clearBtn.addEventListener('click', () => resetConversation('Nowa rozmowa'));
+
+input.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault();
+    form.requestSubmit();
+  }
+});
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (busy || !input.value.trim()) return;
+  const text = input.value.trim();
+  input.value = '';
+
+  const userMsg = addMsg('Ty', text);
+  const assistantMsg = addMsg('Gemma 4', '');
+  setBusy(true);
+  status.textContent = 'Prefill…';
+
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        temp: Number(tempInput.value) || 0,
+        max_new: Number(maxInput.value) || 256,
+        think: thinkInput.checked,
+      }),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `HTTP ${res.status}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let gotAny = false;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const parts = buf.split('\n\n');
+      buf = parts.pop();
+      for (const part of parts) {
+        const line = part.trim();
+        if (!line.startsWith('data:')) continue;
+        const ev = JSON.parse(line.slice(5).trim());
+        if (ev.event === 'token') {
+          if (!gotAny) {
+            gotAny = true;
+            status.textContent = 'Generowanie…';
+          }
+          assistantMsg.body.textContent += ev.text;
+        } else if (ev.event === 'done') {
+          updateMeta(ev);
+          const resetNote = ev.ctx_reset ? ' · auto-reset' : '';
+          const aneNote = ev.ane_submits ? ` · ANE ${ev.ane_submits} submits` : '';
+          const summary = `${ev.decode_tps.toFixed(1)} tok/s decode · ${ev.prefill_tps.toFixed(1)} tok/s prefill · ${ev.decode_tokens} tok · ${(ev.prefill_ms + ev.decode_ms).toFixed(0)} ms${aneNote}${resetNote}`;
+          assistantMsg.stats.textContent = summary;
+          status.textContent = `${ev.decode_tps.toFixed(1)} tok/s`;
+        } else if (ev.event === 'error') {
+          throw new Error(ev.error || 'Błąd generowania.');
+        }
+      }
+    }
+    if (!assistantMsg.body.textContent) {
+      assistantMsg.body.textContent = '(brak tekstu)';
+    }
+  } catch (err) {
+    userMsg.article.remove();
+    assistantMsg.article.remove();
+    input.value = text;
+    status.textContent = err.message;
+  } finally {
+    setBusy(false);
+    input.focus();
+  }
+});
+
+refreshStatus();
+input.focus();
+</script>
+</body>
+</html>
