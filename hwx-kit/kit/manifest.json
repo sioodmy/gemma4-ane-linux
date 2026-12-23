@@ -1,0 +1,138 @@
+{
+  "schema": 1,
+  "model": "google/gemma-4-E2B-it",
+  "architecture": "H13G",
+  "layers_per_chunk": 5,
+  "batch_size": 8,
+  "ctx_len": 512,
+  "lut_bits": 6,
+  "learned_weights_included": false,
+  "chunks": {
+    "chunk_L0_4": {
+      "original_hwx_sha256": "3468b8b2b2c2580851bfdc5261b8d489a5624e437c9e80aa64564f9d410c8094",
+      "original_bytes": 143360000,
+      "template_gz_file": "chunk_L0_4.hwx.tpl.gz",
+      "template_gz_bytes": 259062,
+      "stripped_regions": [
+        {
+          "segment": "__TEXT_CONST_TAIL",
+          "vmaddr": 817830400,
+          "vmsize": 142108160,
+          "fileoff": 1251840,
+          "filesize": 142108160
+        }
+      ],
+      "name": "chunk_L0_4",
+      "start": 0,
+      "end": 5
+    },
+    "chunk_L5_9": {
+      "original_hwx_sha256": "0965a1ae4147f8f59a3cd252be6a7e03d512a9ac51f476885624b84d34ddc0c9",
+      "original_bytes": 143360000,
+      "template_gz_file": "chunk_L5_9.hwx.tpl.gz",
+      "template_gz_bytes": 259062,
+      "stripped_regions": [
+        {
+          "segment": "__TEXT_CONST_TAIL",
+          "vmaddr": 817830400,
+          "vmsize": 142108160,
+          "fileoff": 1251840,
+          "filesize": 142108160
+        }
+      ],
+      "name": "chunk_L5_9",
+      "start": 5,
+      "end": 10
+    },
+    "chunk_L10_14": {
+      "original_hwx_sha256": "f28877c4ca5bfcae645f234d646cd34a10caa59dc851d36db23ed62086e2eab8",
+      "original_bytes": 143360000,
+      "template_gz_file": "chunk_L10_14.hwx.tpl.gz",
+      "template_gz_bytes": 259066,
+      "stripped_regions": [
+        {
+          "segment": "__TEXT_CONST_TAIL",
+          "vmaddr": 817830400,
+          "vmsize": 142108160,
+          "fileoff": 1251840,
+          "filesize": 142108160
+        }
+      ],
+      "name": "chunk_L10_14",
+      "start": 10,
+      "end": 15
+    },
+    "chunk_L15_19": {
+      "original_hwx_sha256": "890641086c84b09cfb7145aca55e0784ac971eb64ff5a68d45deec353a40f636",
+      "original_bytes": 247431168,
+      "template_gz_file": "chunk_L15_19.hwx.tpl.gz",
+      "template_gz_bytes": 424499,
+      "stripped_regions": [
+        {
+          "segment": "__TEXT_CONST_TAIL",
+          "vmaddr": 816247552,
+          "vmsize": 245566720,
+          "fileoff": 1864448,
+          "filesize": 245566720
+        }
+      ],
+      "name": "chunk_L15_19",
+      "start": 15,
+      "end": 20
+    },
+    "chunk_L20_24": {
+      "original_hwx_sha256": "ab7a129338f636a8189fb94a70eea98bc7223cd9657e30c7217187773076eafe",
+      "original_bytes": 247431168,
+      "template_gz_file": "chunk_L20_24.hwx.tpl.gz",
+      "template_gz_bytes": 424500,
+      "stripped_regions": [
+        {
+          "segment": "__TEXT_CONST_TAIL",
+          "vmaddr": 816247552,
+          "vmsize": 245566720,
+          "fileoff": 1864448,
+          "filesize": 245566720
+        }
+      ],
+      "name": "chunk_L20_24",
+      "start": 20,
+      "end": 25
+    },
+    "chunk_L25_29": {
+      "original_hwx_sha256": "d22318e66cd01c25f17e1a74b966ecae316fdaab7fa77ac1c7b334bfe6b09db6",
+      "original_bytes": 247431168,
+      "template_gz_file": "chunk_L25_29.hwx.tpl.gz",
+      "template_gz_bytes": 424499,
+      "stripped_regions": [
+        {
+          "segment": "__TEXT_CONST_TAIL",
+          "vmaddr": 816247552,
+          "vmsize": 245566720,
+          "fileoff": 1864448,
+          "filesize": 245566720
+        }
+      ],
+      "name": "chunk_L25_29",
+      "start": 25,
+      "end": 30
+    },
+    "chunk_L30_34": {
+      "original_hwx_sha256": "6c6b55e2c239ea4af630fc54d924d9d827677f242378f1a5a1b297de94e12fae",
+      "original_bytes": 247431168,
+      "template_gz_file": "chunk_L30_34.hwx.tpl.gz",
+      "template_gz_bytes": 424500,
+      "stripped_regions": [
+        {
+          "segment": "__TEXT_CONST_TAIL",
+          "vmaddr": 816247552,
+          "vmsize": 245566720,
+          "fileoff": 1864448,
+          "filesize": 245566720
+        }
+      ],
+      "name": "chunk_L30_34",
+      "start": 30,
+      "end": 35
+    }
+  }
+}
