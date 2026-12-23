@@ -442,6 +442,16 @@ def compile_one_chunk(
     import coremltools.optimize.coreml as cto
     import numpy as np
 
+    # Import shared ANECCompile fallback helper from sibling script
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from macos_compile_lfm3_dflash2 import run_anec_with_fallbacks
+
+    out_names = ["hidden_out"]
+    if n_swa_kv > 0:
+        out_names.extend(["new_k_swa", "new_v_swa"])
+    if n_full_kv > 0:
+        out_names.extend(["new_k_full", "new_v_full"])
+
     min_target = getattr(ct.target, "macOS15", getattr(ct.target, "macOS14", ct.target.macOS13))
     try:
         with torch.no_grad():
@@ -449,13 +459,15 @@ def compile_one_chunk(
         del mod
         gc.collect()
 
-        print("  -> ct.convert (FP16, CPU_AND_NE)...")
+        print("  -> ct.convert (FP16, CPU_AND_NE, mlprogram)...")
         mlmodel = ct.convert(
             traced,
             inputs=[ct.TensorType(name=nm, shape=t.shape, dtype=np.float16) for nm, t in zip(input_names, ex)],
+            outputs=[ct.TensorType(name=nm, dtype=np.float16) for nm in out_names],
             compute_precision=ct.precision.FLOAT16,
             compute_units=ct.ComputeUnit.CPU_AND_NE,
             minimum_deployment_target=min_target,
+            convert_to="mlprogram",
         )
         del traced
         gc.collect()
@@ -477,36 +489,22 @@ def compile_one_chunk(
         compiled_dir = work_dir / f"{name}_compiled"
         print("  -> xcrun coremlcompiler compile...")
         subprocess.run(["xcrun", "coremlcompiler", "compile", str(mlpkg), str(compiled_dir)], check=True)
-        shutil.rmtree(str(mlpkg), ignore_errors=True)
 
         hwx_files = list(compiled_dir.rglob("model.hwx"))
         hwx_out_dir = work_dir / f"{name}_hwx"
         if not hwx_files:
-            mil_files = list(compiled_dir.rglob("model.mil"))
-            if not mil_files:
-                raise RuntimeError(f"coremlcompiler produced no model.mil for {name} (check {compiled_dir})")
-            capture_dir = mil_files[0].parent
-            w_nested = capture_dir / "weights" / "weight.bin"
-            w_flat = capture_dir / "weights.bin"
-            if not w_flat.exists():
-                if w_nested.exists():
-                    link_or_clone_weights(w_nested, w_flat)
-                else:
-                    alt = list(compiled_dir.rglob("weight.bin")) + list(compiled_dir.rglob("weights.bin"))
-                    if alt:
-                        link_or_clone_weights(alt[0], w_flat)
-                    else:
-                        w_flat.write_bytes(b"")
+            mil_candidates = (
+                list(mlpkg.rglob("model.mil")) + list(compiled_dir.rglob("model.mil"))
+            )
+            if not mil_candidates:
+                raise RuntimeError(f"No model.mil found in {mlpkg} or {compiled_dir}")
             anec_bin = ensure_ane_compile_bin(out_dir)
-            hwx_out_dir.mkdir(parents=True, exist_ok=True)
-            print("  -> ANECCompile (h13 -> model.hwx + status.json)...")
-            subprocess.run([str(anec_bin), str(capture_dir), str(hwx_out_dir), "h13"], check=True)
-            hwx_files = list(hwx_out_dir.rglob("model.hwx"))
+            hwx_files = run_anec_with_fallbacks(anec_bin, mil_candidates, work_dir, hwx_out_dir)
+        shutil.rmtree(str(mlpkg), ignore_errors=True)
 
         if not hwx_files:
-            listing = [str(p.relative_to(work_dir)) for p in work_dir.rglob("*")]
             raise RuntimeError(
-                f"ANECCompile produced no model.hwx for {name}. Files seen: {listing[:25]}"
+                f"ANECCompile produced no model.hwx for {name} (see [diag] output above)."
             )
 
         tpl_path = out_dir / "kit" / f"{name}.hwx.tpl.gz"

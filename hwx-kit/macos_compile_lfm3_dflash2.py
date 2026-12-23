@@ -671,6 +671,118 @@ def link_or_clone_weights(src: Path, dst: Path) -> None:
     shutil.copy2(str(src), str(dst))
 
 
+def run_anec_with_fallbacks(
+    anec_bin: Path,
+    mil_candidates: List[Path],
+    work_dir: Path,
+    hwx_out_dir: Path,
+) -> List[Path]:
+    """Try ANECCompile on coremlc / mlpackage MIL variants and print MIL diagnostics on failure."""
+    import re
+
+    def prepare_dir(mil_src: Path, tag: str, mil_text: Optional[str] = None) -> Path:
+        cdir = work_dir / f"anec_{tag}"
+        if cdir.exists():
+            shutil.rmtree(str(cdir), ignore_errors=True)
+        cdir.mkdir(parents=True, exist_ok=True)
+        if mil_text is None:
+            shutil.copyfile(str(mil_src), str(cdir / "model.mil"))
+        else:
+            (cdir / "model.mil").write_text(mil_text)
+        # Expose weights at BOTH weights.bin and weights/weight.bin (zero-copy link/clone)
+        src_root = mil_src.parent
+        w_src = None
+        for cand in (
+            src_root / "weights" / "weight.bin",
+            src_root / "weights.bin",
+            src_root / "weight.bin",
+        ):
+            if cand.exists():
+                w_src = cand
+                break
+        if w_src is None:
+            found = list(work_dir.rglob("weight.bin")) + list(work_dir.rglob("weights.bin"))
+            if found:
+                w_src = found[0]
+        if w_src is not None:
+            link_or_clone_weights(w_src, cdir / "weights.bin")
+            (cdir / "weights").mkdir(parents=True, exist_ok=True)
+            link_or_clone_weights(w_src, cdir / "weights" / "weight.bin")
+        else:
+            (cdir / "weights.bin").write_bytes(b"")
+        return cdir
+
+    def print_mil_diag(label: str, mil_path: Path) -> None:
+        try:
+            lines = mil_path.read_text(errors="replace").splitlines()
+        except OSError as exc:
+            print(f"  [diag] Cannot read {mil_path}: {exc}")
+            return
+        print(f"  [diag:{label}] {mil_path.name}: {len(lines)} lines")
+        for ln in lines[:6]:
+            print(f"    | {ln[:160]}")
+        for ln in lines[-3:]:
+            print(f"    | ... {ln[:160]}")
+        blob_lines = [ln for ln in lines if "BLOBFILE" in ln]
+        if blob_lines:
+            print(f"    | BLOBFILE sample: {blob_lines[0][:160]}")
+        ops = sorted(set(re.findall(r"=\s*([a-z][a-z0-9_]*)\s*\(", "\n".join(lines))))
+        print(f"    | ops ({len(ops)}): {', '.join(ops[:30])}")
+
+    tried = []
+    for idx, mil_src in enumerate(mil_candidates):
+        if not mil_src.exists():
+            continue
+        raw = mil_src.read_text(errors="replace")
+        variants = [
+            (f"c{idx}_raw", raw),
+            (f"c{idx}_flatw", raw.replace("@model_path/weights/weight.bin", "weights.bin")),
+            (
+                f"c{idx}_nobuildinfo",
+                re.sub(r"^\[buildInfo\s*=.*\]\s*\n", "", raw.replace("@model_path/weights/weight.bin", "weights.bin"), flags=re.M),
+            ),
+            (
+                f"c{idx}_ios17",
+                re.sub(r"^program\([^)]*\)", "program(1.2)", re.sub(r"func main<[^>]*>", "func main<ios17>", raw.replace("@model_path/weights/weight.bin", "weights.bin"))),
+            ),
+        ]
+        seen_texts = set()
+        for tag, txt in variants:
+            if txt in seen_texts:
+                continue
+            seen_texts.add(txt)
+            cdir = prepare_dir(mil_src, tag, txt)
+            if hwx_out_dir.exists():
+                shutil.rmtree(str(hwx_out_dir), ignore_errors=True)
+            hwx_out_dir.mkdir(parents=True, exist_ok=True)
+            print(f"  -> ANECCompile [{tag}] (h13)...")
+            proc = subprocess.run([str(anec_bin), str(cdir), str(hwx_out_dir), "h13"])
+            tried.append((tag, mil_src, proc.returncode))
+            if proc.returncode == 0:
+                hwx_files = list(hwx_out_dir.rglob("model.hwx"))
+                if hwx_files:
+                    return hwx_files
+            shutil.rmtree(str(cdir), ignore_errors=True)
+
+    print("\n[diag] All ANECCompile variants failed:")
+    for tag, src, rc in tried:
+        print(f"  - {tag} (src={src.name}, rc={rc})")
+    for mil_src in mil_candidates:
+        if mil_src.exists():
+            print_mil_diag(mil_src.parent.name, mil_src)
+    # Also print macOS ANECompiler version
+    for plist in (
+        "/System/Library/PrivateFrameworks/ANECompiler.framework/Resources/version.plist",
+        "/System/Library/PrivateFrameworks/ANECompiler.framework/Resources/Info.plist",
+    ):
+        if Path(plist).exists():
+            out = subprocess.run(["plutil", "-p", plist], capture_output=True, text=True)
+            for ln in out.stdout.splitlines():
+                if any(k in ln for k in ("Version", "BuildVersion", "ProjectName")):
+                    print(f"  [ANECompiler] {ln.strip()}")
+    return []
+
+
 def make_chunk_plan(layers_per_chunk: int, include_head: bool) -> List[dict]:
     plan = []
     for s in range(0, N_LAYERS, layers_per_chunk):
@@ -785,6 +897,20 @@ def compile_one_chunk(
     import coremltools.optimize.coreml as cto
     import numpy as np
 
+    # Build explicit FP16 output TensorType list to avoid fp32 outputs / var_XXX renaming
+    if kind == "target":
+        out_names = ["hidden_out"]
+        if mod.n_conv > 0:
+            out_names.append("new_conv_states")
+        if mod.n_attn > 0:
+            out_names.extend(["new_k", "new_v"])
+        if mod.tap_local:
+            out_names.append("captures")
+    elif kind == "draft":
+        out_names = ["hidden_out", "new_k", "new_v"]
+    else:
+        out_names = ["logits"]
+
     min_target = getattr(ct.target, "macOS15", getattr(ct.target, "macOS14", ct.target.macOS13))
     try:
         with torch.no_grad():
@@ -792,13 +918,15 @@ def compile_one_chunk(
         del mod
         gc.collect()
 
-        print(f"  -> ct.convert (FP16, CPU_AND_NE)...")
+        print(f"  -> ct.convert (FP16, CPU_AND_NE, mlprogram)...")
         mlmodel = ct.convert(
             traced,
             inputs=[ct.TensorType(name=nm, shape=t.shape, dtype=np.float16) for nm, t in zip(input_names, ex)],
+            outputs=[ct.TensorType(name=nm, dtype=np.float16) for nm in out_names],
             compute_precision=ct.precision.FLOAT16,
             compute_units=ct.ComputeUnit.CPU_AND_NE,
             minimum_deployment_target=min_target,
+            convert_to="mlprogram",
         )
         del traced
         gc.collect()
@@ -820,41 +948,25 @@ def compile_one_chunk(
         compiled_dir = work_dir / f"{name}_compiled"
         print(f"  -> xcrun coremlcompiler compile...")
         subprocess.run(["xcrun", "coremlcompiler", "compile", str(mlpkg), str(compiled_dir)], check=True)
-        # Delete .mlpackage right away to halve peak disk usage
-        shutil.rmtree(str(mlpkg), ignore_errors=True)
 
         # coremlcompiler emits a portable .mlmodelc (model.mil + weights/weight.bin), NOT model.hwx!
         # Invoke Apple's ANECompiler.framework ANECCompile(..., TargetArchitecture="h13") to produce
-        # the real H13G model.hwx + status.json.
+        # the real H13G model.hwx + status.json (trying mlpackage MIL & normalized fallbacks if needed).
         hwx_files = list(compiled_dir.rglob("model.hwx"))
         hwx_out_dir = work_dir / f"{name}_hwx"
         if not hwx_files:
-            mil_files = list(compiled_dir.rglob("model.mil"))
-            if not mil_files:
-                raise RuntimeError(f"coremlcompiler produced no model.mil for {name} (check {compiled_dir})")
-            capture_dir = mil_files[0].parent
-            w_nested = capture_dir / "weights" / "weight.bin"
-            w_flat = capture_dir / "weights.bin"
-            if not w_flat.exists():
-                if w_nested.exists():
-                    link_or_clone_weights(w_nested, w_flat)
-                else:
-                    # Some graphs have no weights or store them elsewhere under compiled_dir
-                    alt = list(compiled_dir.rglob("weight.bin")) + list(compiled_dir.rglob("weights.bin"))
-                    if alt:
-                        link_or_clone_weights(alt[0], w_flat)
-                    else:
-                        w_flat.write_bytes(b"")
+            mil_candidates = (
+                list(mlpkg.rglob("model.mil")) + list(compiled_dir.rglob("model.mil"))
+            )
+            if not mil_candidates:
+                raise RuntimeError(f"No model.mil found in {mlpkg} or {compiled_dir}")
             anec_bin = ensure_ane_compile_bin(out_dir)
-            hwx_out_dir.mkdir(parents=True, exist_ok=True)
-            print(f"  -> ANECCompile (h13 -> model.hwx + status.json)...")
-            subprocess.run([str(anec_bin), str(capture_dir), str(hwx_out_dir), "h13"], check=True)
-            hwx_files = list(hwx_out_dir.rglob("model.hwx"))
+            hwx_files = run_anec_with_fallbacks(anec_bin, mil_candidates, work_dir, hwx_out_dir)
+        shutil.rmtree(str(mlpkg), ignore_errors=True)
 
         if not hwx_files:
-            listing = [str(p.relative_to(work_dir)) for p in work_dir.rglob("*")]
             raise RuntimeError(
-                f"ANECCompile produced no model.hwx for {name}. Files seen: {listing[:25]}"
+                f"ANECCompile produced no model.hwx for {name} (see [diag] output above)."
             )
 
         tpl_path = out_dir / "kit" / f"{name}.hwx.tpl.gz"
