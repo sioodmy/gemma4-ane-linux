@@ -6,6 +6,23 @@ Wynikiem jest lekki katalog `kit/` (**bez wag modelu**, ~10–25 MB skompresowan
 
 > **Uwaga licencyjna:** `LFM3-1.7B` i `LFM3-1.7B-DFlash2` używają licencji **LFM 1.0**. Do repozytorium wrzucaj **wyłącznie** wygenerowany katalog `kit/` (bez wag) — nigdy `models/` ani zrekonstruowanych plików `*.hwx`.
 
+## Szybki start (one-liner)
+
+Skrypt `hwx-kit/compile_macos.sh` sam sprawdza macOS, realne wolne miejsce, `coremlcompiler`, `clang++`, `python3`, tworzy `.venv`, doinstalowuje brakujące paczki (`--no-cache-dir`), buduje `ane_compile_hwx`, uruchamia tryb `--low-disk` z checkpointami i na końcu pakuje `*_weightfree.tar.gz`:
+
+```bash
+# LFM3-1.7B + DFlash2:
+git clone https://github.com/sioodmy/gemma4-ane-linux.git && cd gemma4-ane-linux && bash hwx-kit/compile_macos.sh lfm3
+
+# Gemma 4 E2B:
+bash hwx-kit/compile_macos.sh gemma4
+
+# Oba modele po kolei (lub na dysku zewnętrznym):
+OUT_DIR=/Volumes/USB bash hwx-kit/compile_macos.sh both
+```
+
+*(Jeśli już masz repo, wystarczy `git pull origin main && bash hwx-kit/compile_macos.sh lfm3` — albo `gemma4` / `both`.)*
+
 ---
 
 ## 1. Sprawdź realne wolne miejsce na dysku
