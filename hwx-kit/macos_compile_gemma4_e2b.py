@@ -173,6 +173,100 @@ def link_or_clone_weights(src: Path, dst: Path) -> None:
     shutil.copy2(str(src), str(dst))
 
 
+def run_anec_with_fallbacks(
+    anec_bin: Path,
+    mil_candidates: List[Path],
+    work_dir: Path,
+    hwx_out_dir: Path,
+) -> List[Path]:
+    """Try ANECCompile on coremlc / mlpackage MIL variants and print MIL diagnostics on failure."""
+    import re
+
+    def prepare_dir(mil_src: Path, tag: str, mil_text: Optional[str] = None) -> Path:
+        cdir = work_dir / f"anec_{tag}"
+        if cdir.exists():
+            shutil.rmtree(str(cdir), ignore_errors=True)
+        cdir.mkdir(parents=True, exist_ok=True)
+        if mil_text is None:
+            shutil.copyfile(str(mil_src), str(cdir / "model.mil"))
+        else:
+            (cdir / "model.mil").write_text(mil_text)
+        src_root = mil_src.parent
+        w_src = None
+        for cand in (
+            src_root / "weights" / "weight.bin",
+            src_root / "weights.bin",
+            src_root / "weight.bin",
+        ):
+            if cand.exists():
+                w_src = cand
+                break
+        if w_src is None:
+            found = list(work_dir.rglob("weight.bin")) + list(work_dir.rglob("weights.bin"))
+            if found:
+                w_src = found[0]
+        if w_src is not None:
+            link_or_clone_weights(w_src, cdir / "weights.bin")
+            (cdir / "weights").mkdir(parents=True, exist_ok=True)
+            link_or_clone_weights(w_src, cdir / "weights" / "weight.bin")
+        else:
+            (cdir / "weights.bin").write_bytes(b"")
+        return cdir
+
+    tried = []
+    for idx, mil_src in enumerate(mil_candidates):
+        if not mil_src.exists():
+            continue
+        raw = mil_src.read_text(errors="replace")
+        variants = [
+            (f"c{idx}_raw", raw),
+            (f"c{idx}_flatw", raw.replace("@model_path/weights/weight.bin", "weights.bin")),
+            (
+                f"c{idx}_nobuildinfo",
+                re.sub(
+                    r"^\[buildInfo\s*=.*\]\s*\n",
+                    "",
+                    raw.replace("@model_path/weights/weight.bin", "weights.bin"),
+                    flags=re.M,
+                ),
+            ),
+            (
+                f"c{idx}_ios17",
+                re.sub(
+                    r"^program\([^)]*\)",
+                    "program(1.2)",
+                    re.sub(
+                        r"func main<[^>]*>",
+                        "func main<ios17>",
+                        raw.replace("@model_path/weights/weight.bin", "weights.bin"),
+                    ),
+                ),
+            ),
+        ]
+        seen_texts = set()
+        for tag, txt in variants:
+            if txt in seen_texts:
+                continue
+            seen_texts.add(txt)
+            cdir = prepare_dir(mil_src, tag, txt)
+            if hwx_out_dir.exists():
+                shutil.rmtree(str(hwx_out_dir), ignore_errors=True)
+            hwx_out_dir.mkdir(parents=True, exist_ok=True)
+            print(f"  -> ANECCompile [{tag}] (h13)...")
+            proc = subprocess.run([str(anec_bin), str(cdir), str(hwx_out_dir), "h13"])
+            tried.append((tag, mil_src, proc.returncode))
+            if proc.returncode == 0:
+                hwx_files = list(hwx_out_dir.rglob("model.hwx"))
+                if hwx_files:
+                    return hwx_files
+            shutil.rmtree(str(cdir), ignore_errors=True)
+
+    print("\n[diag] All ANECCompile variants failed:")
+    for tag, src, rc in tried:
+        print(f"  - {tag} (src={src.name}, rc={rc})")
+    return []
+
+
 # ---------------------------------------------------------------------------
 # Lazy PyTorch modules (so --status / --clean-tmp work with stdlib only)
 # ---------------------------------------------------------------------------
@@ -318,6 +412,8 @@ def build_torch_modules():
 # H13G `.hwx` stripper
 # ---------------------------------------------------------------------------
 def strip_hwx_to_template(hwx_path: Path, out_tpl_gz: Path) -> dict:
+    """Zero out learned LUT6 coefficient banks (inside __TEXT constants tail after bar_vm[1]
+    and any non-__TEXT segment payloads) so the resulting template is tiny & weight-free."""
     data = bytearray(hwx_path.read_bytes())
     orig_sha = sha256_bytes(bytes(data))
     magic, cputype, cpusubtype, _, ncmds, _ = struct.unpack_from("<6I", data, 0)
@@ -326,12 +422,16 @@ def strip_hwx_to_template(hwx_path: Path, out_tpl_gz: Path) -> dict:
 
     cur = 32
     stripped = []
+    tsk_size = None
+    text_seg = None
     for _ in range(ncmds):
         cmd, csz = struct.unpack_from("<2I", data, cur)
         if cmd == 0x19:  # LC_SEGMENT_64
             segname = data[cur + 8 : cur + 24].split(b"\0", 1)[0].decode("ascii", "replace")
             vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<4Q", data, cur + 24)
-            if segname != "__TEXT" and filesize > 0:
+            if segname == "__TEXT":
+                text_seg = (int(vmaddr), int(vmsize), int(fileoff), int(filesize))
+            elif filesize > 0:
                 data[fileoff : fileoff + filesize] = b"\x00" * filesize
                 stripped.append({
                     "segment": segname,
@@ -340,7 +440,29 @@ def strip_hwx_to_template(hwx_path: Path, out_tpl_gz: Path) -> dict:
                     "fileoff": int(fileoff),
                     "filesize": int(filesize),
                 })
+        elif cmd == 0x04 and csz >= 0x820:  # LC_UNIXTHREAD flavor=1
+            flavor = struct.unpack_from("<I", data, cur + 8)[0]
+            if flavor == 1:
+                bar0, bar1 = struct.unpack_from("<2Q", data, cur + 16)
+                if bar1 > bar0:
+                    tsk_size = int(bar1 - bar0)
         cur += csz
+
+    # In ANECCompile H13G outputs, LUT6 weight banks (K*_ne_0..15) sit in __TEXT's constants tail
+    # starting right after `tsk_size` (BAR1 - BAR0). Zero that tail while keeping task descriptors intact.
+    if text_seg is not None and tsk_size is not None:
+        _, _, t_off, t_sz = text_seg
+        if 0 < tsk_size < t_sz:
+            tail_off = t_off + tsk_size
+            tail_len = t_sz - tsk_size
+            data[tail_off : tail_off + tail_len] = b"\x00" * tail_len
+            stripped.append({
+                "segment": "__TEXT_CONST_TAIL",
+                "vmaddr": int(text_seg[0] + tsk_size),
+                "vmsize": int(tail_len),
+                "fileoff": int(tail_off),
+                "filesize": int(tail_len),
+            })
 
     out_tpl_gz.parent.mkdir(parents=True, exist_ok=True)
     tmp_gz = out_tpl_gz.with_suffix(out_tpl_gz.suffix + ".tmp")
@@ -441,10 +563,6 @@ def compile_one_chunk(
     import coremltools as ct
     import coremltools.optimize.coreml as cto
     import numpy as np
-
-    # Import shared ANECCompile fallback helper from sibling script
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from macos_compile_lfm3_dflash2 import run_anec_with_fallbacks
 
     out_names = ["hidden_out"]
     if n_swa_kv > 0:
