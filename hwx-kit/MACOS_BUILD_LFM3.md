@@ -94,6 +94,7 @@ Co się stanie:
 - Pobierze oba kompaktowe modele Q4_0 (`LFM3-1.7B-QAD-Q4_0.gguf` 1.0 GB + `LFM3-1.7B-DFlash2-Q4_0.gguf` 222 MB) do `./lfm3_h13_kit/models/`.
 - Podzieli target na **12 małych chunków po 2 warstwy** (`target_L0_1` .. `target_L22_23`) + `draft_dflash2` + `lm_head` (**14 chunków łącznie**).
 - Przekieruje `TMPDIR` do `./lfm3_h13_kit/tmp/` i **natychmiast usuwa** `.mlpackage`, `_compiled/` i `tmp/` po każdym chunku (również w bloku `finally:` przy błędzie lub `Ctrl+C`).
+- Automatycznie buduje lekki helper `ane_compile_hwx` (`hwx-kit/ane_compile_hwx.mm`, przez `dlopen` na `ANECompiler.framework`), który kompiluje `.mlmodelc` (`model.mil` + `weights.bin`) do prawdziwego H13G **`model.hwx` + `status.json`** (bo samo `xcrun coremlcompiler compile` generuje tylko `.mlmodelc`).
 - Po każdym ukończonym chunku atomowo zapisuje postęp do `./lfm3_h13_kit/kit/state.json`.
 
 ### Wariant B — gdy masz naprawdę mało miejsca (< 4 GB realnie wolne)

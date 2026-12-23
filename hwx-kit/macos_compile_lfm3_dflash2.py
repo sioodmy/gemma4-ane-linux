@@ -636,6 +636,41 @@ def strip_hwx_to_template(hwx_path: Path, out_tpl_gz: Path) -> dict:
     }
 
 
+def ensure_ane_compile_bin(out_dir: Path) -> Path:
+    """Compile the tiny dlopen-based ANECCompile wrapper once on macOS."""
+    bin_path = out_dir / "bin" / "ane_compile_hwx"
+    if bin_path.exists() and os.access(str(bin_path), os.X_OK):
+        return bin_path
+    src = Path(__file__).resolve().with_name("ane_compile_hwx.mm")
+    if not src.exists():
+        raise RuntimeError(f"Missing {src} (needed to compile .mlmodelc -> H13G model.hwx)")
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[tool] Building {bin_path} ...")
+    subprocess.run(
+        ["clang++", "-O2", "-std=c++17", "-fobjc-arc", str(src),
+         "-framework", "Foundation", "-o", str(bin_path)],
+        check=True,
+    )
+    return bin_path
+
+
+def link_or_clone_weights(src: Path, dst: Path) -> None:
+    """Expose weights.bin beside model.mil without duplicating disk usage."""
+    if dst.exists():
+        return
+    try:
+        os.link(str(src), str(dst))
+        return
+    except OSError:
+        pass
+    try:
+        subprocess.run(["cp", "-c", str(src), str(dst)], check=True)
+        return
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    shutil.copy2(str(src), str(dst))
+
+
 def make_chunk_plan(layers_per_chunk: int, include_head: bool) -> List[dict]:
     plan = []
     for s in range(0, N_LAYERS, layers_per_chunk):
@@ -788,9 +823,39 @@ def compile_one_chunk(
         # Delete .mlpackage right away to halve peak disk usage
         shutil.rmtree(str(mlpkg), ignore_errors=True)
 
+        # coremlcompiler emits a portable .mlmodelc (model.mil + weights/weight.bin), NOT model.hwx!
+        # Invoke Apple's ANECompiler.framework ANECCompile(..., TargetArchitecture="h13") to produce
+        # the real H13G model.hwx + status.json.
         hwx_files = list(compiled_dir.rglob("model.hwx"))
+        hwx_out_dir = work_dir / f"{name}_hwx"
         if not hwx_files:
-            raise RuntimeError(f"coremlcompiler produced no model.hwx for {name} (check {compiled_dir})")
+            mil_files = list(compiled_dir.rglob("model.mil"))
+            if not mil_files:
+                raise RuntimeError(f"coremlcompiler produced no model.mil for {name} (check {compiled_dir})")
+            capture_dir = mil_files[0].parent
+            w_nested = capture_dir / "weights" / "weight.bin"
+            w_flat = capture_dir / "weights.bin"
+            if not w_flat.exists():
+                if w_nested.exists():
+                    link_or_clone_weights(w_nested, w_flat)
+                else:
+                    # Some graphs have no weights or store them elsewhere under compiled_dir
+                    alt = list(compiled_dir.rglob("weight.bin")) + list(compiled_dir.rglob("weights.bin"))
+                    if alt:
+                        link_or_clone_weights(alt[0], w_flat)
+                    else:
+                        w_flat.write_bytes(b"")
+            anec_bin = ensure_ane_compile_bin(out_dir)
+            hwx_out_dir.mkdir(parents=True, exist_ok=True)
+            print(f"  -> ANECCompile (h13 -> model.hwx + status.json)...")
+            subprocess.run([str(anec_bin), str(capture_dir), str(hwx_out_dir), "h13"], check=True)
+            hwx_files = list(hwx_out_dir.rglob("model.hwx"))
+
+        if not hwx_files:
+            listing = [str(p.relative_to(work_dir)) for p in work_dir.rglob("*")]
+            raise RuntimeError(
+                f"ANECCompile produced no model.hwx for {name}. Files seen: {listing[:25]}"
+            )
 
         tpl_path = out_dir / "kit" / f"{name}.hwx.tpl.gz"
         meta = strip_hwx_to_template(hwx_files[0], tpl_path)
@@ -802,12 +867,12 @@ def compile_one_chunk(
         elif kind == "head":
             meta["vocab"] = head_vocab
 
-        # Save compiled CoreML status.json (EXACT tensor names, shapes & byte strides!)
-        for sjson in compiled_dir.rglob("status.json"):
+        # Save compiled CoreML/ANE status.json (EXACT tensor names, shapes & byte strides!)
+        st_files = list(hwx_out_dir.rglob("status.json")) + list(compiled_dir.rglob("status.json"))
+        if st_files:
             st_name = f"{name}.status.json"
-            shutil.copyfile(str(sjson), str(out_dir / "kit" / st_name))
+            shutil.copyfile(str(st_files[0]), str(out_dir / "kit" / st_name))
             meta["status_json_file"] = st_name
-            break
         for cdata in compiled_dir.rglob("coremldata.bin"):
             shutil.copyfile(str(cdata), str(out_dir / "kit" / f"{name}.coremldata.bin"))
             break
