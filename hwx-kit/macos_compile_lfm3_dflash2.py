@@ -802,9 +802,14 @@ def compile_one_chunk(
         elif kind == "head":
             meta["vocab"] = head_vocab
 
-        # Save compiled CoreML metadata if present
-        for sjson in compiled_dir.rglob("coremldata.bin"):
-            shutil.copyfile(str(sjson), str(out_dir / "kit" / f"{name}.coremldata.bin"))
+        # Save compiled CoreML status.json (EXACT tensor names, shapes & byte strides!)
+        for sjson in compiled_dir.rglob("status.json"):
+            st_name = f"{name}.status.json"
+            shutil.copyfile(str(sjson), str(out_dir / "kit" / st_name))
+            meta["status_json_file"] = st_name
+            break
+        for cdata in compiled_dir.rglob("coremldata.bin"):
+            shutil.copyfile(str(cdata), str(out_dir / "kit" / f"{name}.coremldata.bin"))
             break
     finally:
         # Always wipe temp/work artifacts even on interruption or error

@@ -7,7 +7,7 @@ LFM3_SRCS := src/ane_h13.c src/gguf.c src/tokenizer.c src/lfm3_ane.c src/ane_hwx
 
 .PHONY: all clean download-model download-lfm3
 
-all: build/gemma4-ane build/lfm3-ane build/ane_bench build/gguf_inspect build/ane_hwx_run build/libLiteRtCoreAiLinux.so build/test_litert_shim
+all: build/gemma4-ane build/lfm3-ane build/ane_bench build/gguf_inspect build/ane_hwx_run build/ane_hwx_sd_bench build/libLiteRtCoreAiLinux.so build/test_litert_shim
 
 download-model:
 	mkdir -p models
@@ -38,6 +38,9 @@ build/gguf_inspect: src/gguf.c src/gguf_inspect.c | build
 
 build/ane_hwx_run: src/ane_hwx_replay.c src/ane_hwx_run.c | build
 	$(CC) $(CFLAGS) src/ane_hwx_replay.c src/ane_hwx_run.c -o $@ $(LDFLAGS)
+
+build/ane_hwx_sd_bench: src/ane_hwx_replay.c src/ane_hwx_sd_bench.c | build
+	$(CC) $(CFLAGS) src/ane_hwx_replay.c src/ane_hwx_sd_bench.c -o $@ $(LDFLAGS)
 
 build/libLiteRtCoreAiLinux.so: $(CORE_SRCS) src/litert_coreai_linux.c | build
 	$(CC) $(CFLAGS) -fPIC -shared $(CORE_SRCS) src/litert_coreai_linux.c -o $@ $(LDFLAGS)

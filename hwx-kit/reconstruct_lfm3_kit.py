@@ -98,6 +98,11 @@ def extract_templates(kit_dir: Path, out_dir: Path, recipe_path: Optional[Path] 
             "matches_original_sha256": match,
             "weights_patched": patched,
         }
+        st_file = info.get("status_json_file")
+        if st_file and (kit_dir / st_file).exists():
+            st_out = prog_dir / "status.json"
+            st_out.write_bytes((kit_dir / st_file).read_bytes())
+            programs[name]["status"] = str(st_out.resolve())
         if "start" in info:
             programs[name]["start"] = info["start"]
             programs[name]["end"] = info["end"]

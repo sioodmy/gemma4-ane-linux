@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "ane_hwx_replay.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -58,12 +59,6 @@ typedef struct {
     uint64_t filesize;
 } macho_seg_t;
 
-typedef struct {
-    char     name[128];
-    uint8_t  type;
-    uint64_t value;
-} macho_sym_t;
-
 struct ane_hwx_program {
     int              fd;
     uint64_t         tsk_size;
@@ -75,6 +70,19 @@ struct ane_hwx_program {
     int              n_tensors;
     struct drm_ane_submit submit_req;
 };
+
+static inline uint16_t f32_to_f16(float f) {
+    __fp16 h = (__fp16)f;
+    uint16_t u;
+    memcpy(&u, &h, 2);
+    return u;
+}
+
+static inline float f16_to_f32(uint16_t u) {
+    __fp16 h;
+    memcpy(&h, &u, 2);
+    return (float)h;
+}
 
 static int bo_alloc(int fd, size_t size, hwx_bo_t *bo) {
     size_t aligned = (size + 16383u) & ~16383u;
@@ -111,7 +119,148 @@ static void bo_free(int fd, hwx_bo_t *bo) {
 static uint32_t rd_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t rd_u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
+/* ---- Minimal `status.json` parser for LiveInputList / LiveOutputList ---- */
+
+static char *read_text_file(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    if (sz < 0) { fclose(fp); return NULL; }
+    fseek(fp, 0, SEEK_SET);
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t nr = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    buf[nr] = '\0';
+    return buf;
+}
+
+static int json_find_int(const char *obj, const char *end, const char *key, long long *out) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(obj, pat);
+    if (!p || p >= end) return -1;
+    p = strchr(p + strlen(pat), ':');
+    if (!p || p >= end) return -1;
+    p++;
+    while (p < end && isspace((unsigned char)*p)) p++;
+    char *ep = NULL;
+    long long v = strtoll(p, &ep, 10);
+    if (ep == p || ep > end) return -1;
+    *out = v;
+    return 0;
+}
+
+static int json_find_str(const char *obj, const char *end, const char *key,
+                         char *out, size_t out_cap) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(obj, pat);
+    if (!p || p >= end) return -1;
+    p = strchr(p + strlen(pat), ':');
+    if (!p || p >= end) return -1;
+    p++;
+    while (p < end && isspace((unsigned char)*p)) p++;
+    if (p >= end || *p != '"') return -1;
+    p++;
+    const char *q = strchr(p, '"');
+    if (!q || q > end) return -1;
+    size_t len = (size_t)(q - p);
+    if (len >= out_cap) len = out_cap - 1u;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return 0;
+}
+
+static void parse_status_list(ane_hwx_program_t *prog, const char *json,
+                              const char *list_key, int direction) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", list_key);
+    const char *p = strstr(json, pat);
+    if (!p) return;
+    p = strchr(p, '[');
+    if (!p) return;
+    p++;
+
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == ']') break;
+        if (*p != '{') { p++; continue; }
+        const char *obj = p;
+        int depth = 1;
+        p++;
+        while (*p && depth > 0) {
+            if (*p == '{') depth++;
+            else if (*p == '}') depth--;
+            p++;
+        }
+        const char *end = p;
+
+        char name[128] = {0}, dtype[32] = {0};
+        long long batches = 0, channels = 0, depth_d = 0, height = 0, width = 0;
+        long long bstr = 0, pstr = 0, dstr = 0, rstr = 0, interleave = 0;
+        if (json_find_str(obj, end, "Name", name, sizeof(name)) < 0) continue;
+        if (json_find_str(obj, end, "Type", dtype, sizeof(dtype)) < 0) continue;
+        if (strcmp(dtype, "Float16") != 0) continue;
+        if (json_find_int(obj, end, "Interleave", &interleave) < 0 || interleave != 1) continue;
+        if (json_find_int(obj, end, "Batches", &batches) < 0 ||
+            json_find_int(obj, end, "Channels", &channels) < 0 ||
+            json_find_int(obj, end, "Depth", &depth_d) < 0 ||
+            json_find_int(obj, end, "Height", &height) < 0 ||
+            json_find_int(obj, end, "Width", &width) < 0 ||
+            json_find_int(obj, end, "BatchStride", &bstr) < 0 ||
+            json_find_int(obj, end, "PlaneStride", &pstr) < 0 ||
+            json_find_int(obj, end, "DepthStride", &dstr) < 0 ||
+            json_find_int(obj, end, "RowStride", &rstr) < 0) {
+            continue;
+        }
+
+        /* Strip trailing "@output" suffix used by coremlcompiler */
+        size_t nl = strlen(name);
+        if (nl > 7 && strcmp(name + nl - 7, "@output") == 0) {
+            name[nl - 7] = '\0';
+        }
+
+        for (int i = 0; i < prog->n_tensors; i++) {
+            ane_hwx_tensor_t *t = &prog->tensors[i];
+            if (strcmp(t->name, name) != 0) continue;
+            size_t surf_bytes = (size_t)bstr * (size_t)batches;
+            if (batches <= 0 || channels <= 0 || depth_d <= 0 || height <= 0 || width <= 0) break;
+            if (surf_bytes > t->bytes) break;
+            t->geom.valid = 1;
+            t->geom.direction = direction;
+            t->geom.shape[0] = (int)batches;
+            t->geom.shape[1] = (int)channels;
+            t->geom.shape[2] = (int)depth_d;
+            t->geom.shape[3] = (int)height;
+            t->geom.shape[4] = (int)width;
+            t->geom.strides[0] = (size_t)bstr;
+            t->geom.strides[1] = (size_t)pstr;
+            t->geom.strides[2] = (size_t)dstr;
+            t->geom.strides[3] = (size_t)rstr;
+            t->geom.strides[4] = 2u;
+            t->geom.surface_bytes = surf_bytes;
+            break;
+        }
+    }
+}
+
+static void load_status_geometries(ane_hwx_program_t *prog, const char *status_path) {
+    char *json = read_text_file(status_path);
+    if (!json) return;
+    parse_status_list(prog, json, "LiveInputList", 0);
+    parse_status_list(prog, json, "LiveOutputList", 1);
+    free(json);
+}
+
 ane_hwx_program_t *ane_hwx_load(const char *hwx_path, const char *dev_path) {
+    return ane_hwx_load_with_status(hwx_path, NULL, dev_path);
+}
+
+ane_hwx_program_t *ane_hwx_load_with_status(const char *hwx_path,
+                                            const char *status_json_path,
+                                            const char *dev_path) {
     if (!hwx_path) return NULL;
     if (!dev_path) dev_path = "/dev/accel/accel0";
 
@@ -209,7 +358,6 @@ ane_hwx_program_t *ane_hwx_load(const char *hwx_path, const char *dev_path) {
     prog->td_count = td_count;
     prog->td_size  = td_size;
 
-    /* Allocate BAR0 (__TEXT + constants tail; kernel synthesizes BAR1 from tsk_size) */
     if (bo_alloc(dev_fd, (size_t)text_seg->filesize + 1u, &prog->bars[0]) < 0) {
         fprintf(stderr, "ane_hwx_load: failed to allocate BAR0 (%llu bytes)\n",
                 (unsigned long long)text_seg->filesize);
@@ -219,7 +367,6 @@ ane_hwx_program_t *ane_hwx_load(const char *hwx_path, const char *dev_path) {
     }
     memcpy(prog->bars[0].ptr, data + text_seg->fileoff, (size_t)text_seg->filesize);
 
-    /* Allocate bootstrap BO: first td_size bytes of __TEXT with W0 network_id patched to 64 */
     if (bo_alloc(dev_fd, td_size, &prog->btsp) < 0) {
         ane_hwx_free(prog);
         munmap(data, fsz);
@@ -230,7 +377,6 @@ ane_hwx_program_t *ane_hwx_load(const char *hwx_path, const char *dev_path) {
     w0 = (w0 & ~(0xFFu << 16)) | (64u << 16); /* ANE_FIFO_NID = 0x40 */
     memcpy(prog->btsp.ptr, &w0, 4);
 
-    /* Allocate remaining BARs 2..31 matching segment vmaddr */
     for (int b = 2; b < ANE_HWX_MAX_BARS; b++) {
         if (bar_vm[b] == 0) continue;
         const macho_seg_t *owner = NULL;
@@ -262,7 +408,6 @@ ane_hwx_program_t *ane_hwx_load(const char *hwx_path, const char *dev_path) {
         }
     }
 
-    /* Map Mach-O tensor symbols (type == 15) to BAR banks */
     if (nsyms > 0 && (size_t)symoff + (size_t)nsyms * 16u <= fsz &&
         (size_t)stroff + (size_t)strsize <= fsz) {
         const char *strtab = (const char *)(data + stroff);
@@ -275,24 +420,29 @@ ane_hwx_program_t *ane_hwx_load(const char *hwx_path, const char *dev_path) {
             for (int b = 2; b < ANE_HWX_MAX_BARS; b++) {
                 if (bar_vm[b] == n_val && prog->bars[b].handle) {
                     ane_hwx_tensor_t *t = &prog->tensors[prog->n_tensors++];
+                    memset(t, 0, sizeof(*t));
                     snprintf(t->name, sizeof(t->name), "%s", strtab + n_strx);
                     t->bank = b;
                     t->bytes = prog->bars[b].size;
                     t->is_surface = !prog->bars[b].is_scratch;
+                    t->geom.direction = -1;
                     break;
                 }
             }
         }
     }
 
-    /* Build reusable submit ioctl request */
+    if (status_json_path && status_json_path[0]) {
+        load_status_geometries(prog, status_json_path);
+    }
+
     memset(&prog->submit_req, 0, sizeof(prog->submit_req));
     prog->submit_req.tsk_size    = prog->tsk_size;
     prog->submit_req.td_count    = prog->td_count;
     prog->submit_req.td_size     = prog->td_size;
     prog->submit_req.btsp_handle = prog->btsp.handle;
     for (int b = 0; b < ANE_HWX_MAX_BARS; b++) {
-        if (b == 1) continue; /* BAR1 is kernel-synthesized */
+        if (b == 1) continue;
         prog->submit_req.handles[b] = prog->bars[b].handle;
     }
 
@@ -312,9 +462,18 @@ uint32_t ane_hwx_td_count(const ane_hwx_program_t *prog) { return prog ? prog->t
 uint32_t ane_hwx_td_size(const ane_hwx_program_t *prog)  { return prog ? prog->td_size  : 0; }
 uint64_t ane_hwx_tsk_size(const ane_hwx_program_t *prog) { return prog ? prog->tsk_size : 0; }
 int ane_hwx_num_tensors(const ane_hwx_program_t *prog)   { return prog ? prog->n_tensors : 0; }
+
 const ane_hwx_tensor_t *ane_hwx_get_tensor(const ane_hwx_program_t *prog, int idx) {
     if (!prog || idx < 0 || idx >= prog->n_tensors) return NULL;
     return &prog->tensors[idx];
+}
+
+const ane_hwx_tensor_t *ane_hwx_find_tensor(const ane_hwx_program_t *prog, const char *name) {
+    if (!prog || !name) return NULL;
+    for (int i = 0; i < prog->n_tensors; i++) {
+        if (strcmp(prog->tensors[i].name, name) == 0) return &prog->tensors[i];
+    }
+    return NULL;
 }
 
 void *ane_hwx_surface_by_bank(ane_hwx_program_t *prog, int bank, size_t *out_bytes) {
@@ -324,13 +483,168 @@ void *ane_hwx_surface_by_bank(ane_hwx_program_t *prog, int bank, size_t *out_byt
 }
 
 void *ane_hwx_surface_by_name(ane_hwx_program_t *prog, const char *name, size_t *out_bytes) {
-    if (!prog || !name) return NULL;
-    for (int i = 0; i < prog->n_tensors; i++) {
-        if (strcmp(prog->tensors[i].name, name) == 0) {
-            return ane_hwx_surface_by_bank(prog, prog->tensors[i].bank, out_bytes);
+    const ane_hwx_tensor_t *t = ane_hwx_find_tensor(prog, name);
+    if (!t) return NULL;
+    return ane_hwx_surface_by_bank(prog, t->bank, out_bytes);
+}
+
+int ane_hwx_zero_surface(ane_hwx_program_t *prog, const char *name) {
+    const ane_hwx_tensor_t *t = ane_hwx_find_tensor(prog, name);
+    if (!t) return -ENOENT;
+    uint8_t *dst = prog->bars[t->bank].ptr;
+    size_t sz = t->geom.valid ? t->geom.surface_bytes : t->bytes;
+    memset(dst, 0, sz);
+    return 0;
+}
+
+int ane_hwx_write_input_f16(ane_hwx_program_t *prog, const char *name, const uint16_t *src) {
+    const ane_hwx_tensor_t *t = ane_hwx_find_tensor(prog, name);
+    if (!t || !t->geom.valid || !src) return -EINVAL;
+    const ane_hwx_geom_t *g = &t->geom;
+    uint8_t *dst = prog->bars[t->bank].ptr;
+    const int B = g->shape[0], C = g->shape[1], D = g->shape[2], H = g->shape[3], W = g->shape[4];
+    const size_t row_bytes = (size_t)W * 2u;
+    size_t idx = 0;
+    for (int b = 0; b < B; b++) {
+        for (int c = 0; c < C; c++) {
+            for (int d = 0; d < D; d++) {
+                uint8_t *base = dst + (size_t)b * g->strides[0]
+                                    + (size_t)c * g->strides[1]
+                                    + (size_t)d * g->strides[2];
+                for (int h = 0; h < H; h++) {
+                    memcpy(base + (size_t)h * g->strides[3], src + idx, row_bytes);
+                    idx += (size_t)W;
+                }
+            }
         }
     }
-    return NULL;
+    return 0;
+}
+
+int ane_hwx_write_input_f32(ane_hwx_program_t *prog, const char *name, const float *src) {
+    const ane_hwx_tensor_t *t = ane_hwx_find_tensor(prog, name);
+    if (!t || !t->geom.valid || !src) return -EINVAL;
+    const ane_hwx_geom_t *g = &t->geom;
+    uint8_t *dst = prog->bars[t->bank].ptr;
+    const int B = g->shape[0], C = g->shape[1], D = g->shape[2], H = g->shape[3], W = g->shape[4];
+    uint16_t row_buf[16384];
+    if (W > 16384) return -E2BIG;
+    size_t idx = 0;
+    for (int b = 0; b < B; b++) {
+        for (int c = 0; c < C; c++) {
+            for (int d = 0; d < D; d++) {
+                uint8_t *base = dst + (size_t)b * g->strides[0]
+                                    + (size_t)c * g->strides[1]
+                                    + (size_t)d * g->strides[2];
+                for (int h = 0; h < H; h++) {
+                    for (int w = 0; w < W; w++) row_buf[w] = f32_to_f16(src[idx + w]);
+                    memcpy(base + (size_t)h * g->strides[3], row_buf, (size_t)W * 2u);
+                    idx += (size_t)W;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int ane_hwx_read_output_f16(const ane_hwx_program_t *prog, const char *name, uint16_t *dst) {
+    const ane_hwx_tensor_t *t = ane_hwx_find_tensor(prog, name);
+    if (!t || !t->geom.valid || !dst) return -EINVAL;
+    const ane_hwx_geom_t *g = &t->geom;
+    const uint8_t *src = prog->bars[t->bank].ptr;
+    const int B = g->shape[0], C = g->shape[1], D = g->shape[2], H = g->shape[3], W = g->shape[4];
+    const size_t row_bytes = (size_t)W * 2u;
+    size_t idx = 0;
+    for (int b = 0; b < B; b++) {
+        for (int c = 0; c < C; c++) {
+            for (int d = 0; d < D; d++) {
+                const uint8_t *base = src + (size_t)b * g->strides[0]
+                                          + (size_t)c * g->strides[1]
+                                          + (size_t)d * g->strides[2];
+                for (int h = 0; h < H; h++) {
+                    memcpy(dst + idx, base + (size_t)h * g->strides[3], row_bytes);
+                    idx += (size_t)W;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int ane_hwx_read_output_f32(const ane_hwx_program_t *prog, const char *name, float *dst) {
+    const ane_hwx_tensor_t *t = ane_hwx_find_tensor(prog, name);
+    if (!t || !t->geom.valid || !dst) return -EINVAL;
+    const ane_hwx_geom_t *g = &t->geom;
+    const uint8_t *src = prog->bars[t->bank].ptr;
+    const int B = g->shape[0], C = g->shape[1], D = g->shape[2], H = g->shape[3], W = g->shape[4];
+    size_t idx = 0;
+    for (int b = 0; b < B; b++) {
+        for (int c = 0; c < C; c++) {
+            for (int d = 0; d < D; d++) {
+                const uint8_t *base = src + (size_t)b * g->strides[0]
+                                          + (size_t)c * g->strides[1]
+                                          + (size_t)d * g->strides[2];
+                for (int h = 0; h < H; h++) {
+                    const uint16_t *rp = (const uint16_t *)(base + (size_t)h * g->strides[3]);
+                    for (int w = 0; w < W; w++) dst[idx + w] = f16_to_f32(rp[w]);
+                    idx += (size_t)W;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int ane_hwx_write_cache_rows_f16(ane_hwx_program_t *prog, const char *name,
+                                 const uint16_t *src, int offset, int count) {
+    const ane_hwx_tensor_t *t = ane_hwx_find_tensor(prog, name);
+    if (!t || !t->geom.valid || !src) return -EINVAL;
+    const ane_hwx_geom_t *g = &t->geom;
+    const int B = g->shape[0], C = g->shape[1], D = g->shape[2], H = g->shape[3], W = g->shape[4];
+    if (offset < 0 || count <= 0 || offset + count > H) return -EINVAL;
+    uint8_t *dst = prog->bars[t->bank].ptr;
+    const size_t row_bytes = (size_t)W * 2u;
+    size_t idx = 0;
+    for (int b = 0; b < B; b++) {
+        for (int c = 0; c < C; c++) {
+            for (int d = 0; d < D; d++) {
+                uint8_t *base = dst + (size_t)b * g->strides[0]
+                                    + (size_t)c * g->strides[1]
+                                    + (size_t)d * g->strides[2];
+                for (int r = 0; r < count; r++) {
+                    memcpy(base + (size_t)(offset + r) * g->strides[3], src + idx, row_bytes);
+                    idx += (size_t)W;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int ane_hwx_read_cache_prefix_f16(const ane_hwx_program_t *prog, const char *name,
+                                  uint16_t *dst, int count) {
+    const ane_hwx_tensor_t *t = ane_hwx_find_tensor(prog, name);
+    if (!t || !t->geom.valid || !dst) return -EINVAL;
+    const ane_hwx_geom_t *g = &t->geom;
+    const int B = g->shape[0], C = g->shape[1], D = g->shape[2], H = g->shape[3], W = g->shape[4];
+    if (count <= 0 || count > H) return -EINVAL;
+    const uint8_t *src = prog->bars[t->bank].ptr;
+    const size_t row_bytes = (size_t)W * 2u;
+    size_t idx = 0;
+    for (int b = 0; b < B; b++) {
+        for (int c = 0; c < C; c++) {
+            for (int d = 0; d < D; d++) {
+                const uint8_t *base = src + (size_t)b * g->strides[0]
+                                          + (size_t)c * g->strides[1]
+                                          + (size_t)d * g->strides[2];
+                for (int r = 0; r < count; r++) {
+                    memcpy(dst + idx, base + (size_t)r * g->strides[3], row_bytes);
+                    idx += (size_t)W;
+                }
+            }
+        }
+    }
+    return 0;
 }
 
 int ane_hwx_submit(ane_hwx_program_t *prog, int clear_scratch) {
@@ -345,5 +659,23 @@ int ane_hwx_submit(ane_hwx_program_t *prog, int clear_scratch) {
     if (ioctl(prog->fd, IOCTL_ANE_SUBMIT, &prog->submit_req) < 0) {
         return -errno;
     }
+    return 0;
+}
+
+int ane_hwx_argmax_row_f16(const ane_hwx_program_t *prog, const char *name,
+                           int row, int *out_idx, float *out_val) {
+    const ane_hwx_tensor_t *t = ane_hwx_find_tensor(prog, name);
+    if (!t || !t->geom.valid || row < 0 || row >= t->geom.shape[3]) return -EINVAL;
+    const uint8_t *base = prog->bars[t->bank].ptr;
+    const uint16_t *rp = (const uint16_t *)(base + (size_t)row * t->geom.strides[3]);
+    int W = t->geom.shape[4];
+    int best_i = 0;
+    float best_v = f16_to_f32(rp[0]);
+    for (int w = 1; w < W; w++) {
+        float v = f16_to_f32(rp[w]);
+        if (v > best_v) { best_v = v; best_i = w; }
+    }
+    if (out_idx) *out_idx = best_i;
+    if (out_val) *out_val = best_v;
     return 0;
 }

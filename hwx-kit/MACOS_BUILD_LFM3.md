@@ -172,8 +172,9 @@ Powinny tam być:
 - `manifest.json` (`"learned_weights_included": false`)
 - `state.json`
 - `target_L0_1.hwx.tpl.gz` .. `target_L22_23.hwx.tpl.gz`
-- `draft_dflash2.hwx.tpl.gz`
-- (opcjonalnie) `lm_head.hwx.tpl.gz`
+- `target_L0_1.status.json` .. `target_L22_23.status.json` *(dokładne kształty i byte-stride'y powierzchni I/O z `coremlcompiler`, potrzebne dla `ane_hwx_replay.c`!)*
+- `draft_dflash2.hwx.tpl.gz` + `draft_dflash2.status.json`
+- (opcjonalnie) `lm_head.hwx.tpl.gz` + `lm_head.status.json`
 - `*.coremldata.bin`
 
 Spakuj sam katalog `kit/` i przenieś na Asahi/Aurora Linux (USB, `scp`, udostępniona partycja albo wrzuć do repozytorium / GitHub Releases):

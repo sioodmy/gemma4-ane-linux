@@ -530,6 +530,18 @@ struct lfm3_model {
     float    *d_scores;   /* [max_seq + block_size] */
     float    *d_logits;   /* [vocab_size] */
     float    *d_hp, *d_pred, *d_succ;
+
+    /* Fused H13G .hwx runtime state (LFM3_BACKEND_HWX) */
+    struct {
+        ane_hwx_program_t *target[LFM3_MAX_LAYERS];
+        int                t_start[LFM3_MAX_LAYERS];
+        int                t_end[LFM3_MAX_LAYERS];
+        int                n_target;
+        ane_hwx_program_t *draft;
+        ane_hwx_program_t *head;
+        int                batch_size;
+        int                ctx_len;
+    } hwx;
 };
 
 static const gguf_tensor_t *req_tensor(gguf_file_t *f, const char *name) {
@@ -554,23 +566,137 @@ static void proj_matvec_cpu(lfm3_model_t *m, const gguf_tensor_t *t, const float
     cpu_matvec(&m->pool, t, x, y);
 }
 
+static int parse_hwx_str(const char *obj, const char *end, const char *key,
+                         char *out, size_t cap) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(obj, pat);
+    if (!p || p >= end) return -1;
+    p = strchr(p + strlen(pat), ':');
+    if (!p || p >= end) return -1;
+    p++;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    if (p >= end || *p != '"') return -1;
+    p++;
+    const char *q = strchr(p, '"');
+    if (!q || q > end) return -1;
+    size_t len = (size_t)(q - p);
+    if (len >= cap) len = cap - 1u;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return 0;
+}
+
+static int parse_hwx_int(const char *obj, const char *end, const char *key, int *out) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(obj, pat);
+    if (!p || p >= end) return -1;
+    p = strchr(p + strlen(pat), ':');
+    if (!p || p >= end) return -1;
+    p++;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    char *ep = NULL;
+    long v = strtol(p, &ep, 10);
+    if (ep == p || ep > end) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+static int load_hwx_programs_dir(lfm3_model_t *m, const char *dir) {
+    if (!dir || !dir[0]) return -EINVAL;
+    char idx_path[1024];
+    snprintf(idx_path, sizeof(idx_path), "%s/index.json", dir);
+    FILE *fp = fopen(idx_path, "rb");
+    if (!fp) return -ENOENT;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz <= 0) { fclose(fp); return -EINVAL; }
+    char *json = (char *)malloc((size_t)sz + 1u);
+    if (!json) { fclose(fp); return -ENOMEM; }
+    size_t nr = fread(json, 1, (size_t)sz, fp);
+    fclose(fp);
+    json[nr] = '\0';
+
+    m->hwx.batch_size = 16;
+    m->hwx.ctx_len = 512;
+    parse_hwx_int(json, json + nr, "batch_size", &m->hwx.batch_size);
+    parse_hwx_int(json, json + nr, "ctx_len", &m->hwx.ctx_len);
+
+    const char *progs = strstr(json, "\"programs\"");
+    if (!progs) { free(json); return -EINVAL; }
+    const char *p = strchr(progs, '{');
+    if (!p) { free(json); return -EINVAL; }
+    p++;
+
+    while (*p) {
+        while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) p++;
+        if (*p == '}') break;
+        if (*p != '"') { p++; continue; }
+        const char *kq = strchr(p + 1, '"');
+        if (!kq) break;
+        char entry_name[128] = {0};
+        size_t kl = (size_t)(kq - (p + 1));
+        if (kl >= sizeof(entry_name)) kl = sizeof(entry_name) - 1u;
+        memcpy(entry_name, p + 1, kl);
+
+        const char *obj = strchr(kq + 1, '{');
+        if (!obj) break;
+        const char *q = obj + 1;
+        int depth = 1;
+        while (*q && depth > 0) {
+            if (*q == '{') depth++;
+            else if (*q == '}') depth--;
+            q++;
+        }
+        const char *end = q;
+        p = q;
+
+        char kind[32] = {0}, hwx_path[512] = {0}, status_path[512] = {0};
+        if (parse_hwx_str(obj, end, "kind", kind, sizeof(kind)) < 0) continue;
+        if (parse_hwx_str(obj, end, "hwx", hwx_path, sizeof(hwx_path)) < 0) continue;
+        parse_hwx_str(obj, end, "status", status_path, sizeof(status_path));
+
+        ane_hwx_program_t *prog = ane_hwx_load_with_status(
+            hwx_path, status_path[0] ? status_path : NULL, "/dev/accel/accel0");
+        if (!prog) {
+            fprintf(stderr, "lfm3_hwx: failed to load '%s' (%s)\n", entry_name, hwx_path);
+            free(json);
+            return -EIO;
+        }
+        if (strcmp(kind, "target") == 0 && m->hwx.n_target < LFM3_MAX_LAYERS) {
+            int s = 0, e = 0;
+            parse_hwx_int(obj, end, "start", &s);
+            parse_hwx_int(obj, end, "end", &e);
+            int idx = m->hwx.n_target++;
+            m->hwx.target[idx] = prog;
+            m->hwx.t_start[idx] = s;
+            m->hwx.t_end[idx] = e;
+            fprintf(stderr, "[lfm3-hwx] loaded target chunk %s (L%d..%d, %u TDs, %d tensors)\n",
+                    entry_name, s, e - 1, ane_hwx_td_count(prog), ane_hwx_num_tensors(prog));
+        } else if (strcmp(kind, "draft") == 0) {
+            m->hwx.draft = prog;
+            fprintf(stderr, "[lfm3-hwx] loaded draft %s (%u TDs, %d tensors)\n",
+                    entry_name, ane_hwx_td_count(prog), ane_hwx_num_tensors(prog));
+        } else if (strcmp(kind, "head") == 0) {
+            m->hwx.head = prog;
+            fprintf(stderr, "[lfm3-hwx] loaded head %s (%u TDs, %d tensors)\n",
+                    entry_name, ane_hwx_td_count(prog), ane_hwx_num_tensors(prog));
+        } else {
+            ane_hwx_free(prog);
+        }
+    }
+    free(json);
+    return (m->hwx.n_target > 0) ? 0 : -ENOENT;
+}
+
 lfm3_model_t *lfm3_load(const char *target_gguf_path,
                         const char *draft_gguf_path,
                         lfm3_backend_t backend,
                         const char *hwx_programs_dir,
                         int max_seq,
                         int num_threads) {
-    if (backend == LFM3_BACKEND_HWX) {
-        fprintf(stderr,
-                "lfm3_load: H13G .hwx backend requested (programs dir: %s).\n"
-                "  NOTE: LiquidAI/LFM3-1.7B + DFlash2 requires a one-time macOS template compile:\n"
-                "    python3 hwx-kit/macos_compile_lfm3_dflash2.py --low-disk --out ./lfm3_h13_kit\n"
-                "    python3 hwx-kit/reconstruct_lfm3_kit.py ./lfm3_h13_kit/kit --out build/lfm3_programs\n"
-                "  Until those .hwx templates are built, please run with --backend ane or --backend cpu.\n",
-                hwx_programs_dir ? hwx_programs_dir : "(none)");
-        return NULL;
-    }
-
     gguf_file_t *f = gguf_open(target_gguf_path);
     if (!f) return NULL;
 
@@ -790,12 +916,30 @@ lfm3_model_t *lfm3_load(const char *target_gguf_path,
             lfm3_free(m);
             return NULL;
         }
+    } else if (backend == LFM3_BACKEND_HWX) {
+        const char *pdir = hwx_programs_dir ? hwx_programs_dir : "build/lfm3_programs";
+        int rc = load_hwx_programs_dir(m, pdir);
+        if (rc < 0) {
+            fprintf(stderr,
+                    "lfm3_load: could not load H13G .hwx programs from '%s' (err=%d).\n"
+                    "  Compile the weight-free template kit once on macOS (see hwx-kit/MACOS_BUILD_LFM3.md):\n"
+                    "    python3 hwx-kit/macos_compile_lfm3_dflash2.py --low-disk --out ./lfm3_h13_kit\n"
+                    "    python3 hwx-kit/reconstruct_lfm3_kit.py ./lfm3_h13_kit/kit --out %s\n",
+                    pdir, rc, pdir);
+            lfm3_free(m);
+            return NULL;
+        }
     }
     return m;
 }
 
 void lfm3_free(lfm3_model_t *m) {
     if (!m) return;
+    for (int i = 0; i < m->hwx.n_target; i++) {
+        if (m->hwx.target[i]) ane_hwx_free(m->hwx.target[i]);
+    }
+    if (m->hwx.draft) ane_hwx_free(m->hwx.draft);
+    if (m->hwx.head)  ane_hwx_free(m->hwx.head);
     if (m->ane) ane_h13_destroy(m->ane);
     if (m->pool.n_threads > 0) mv_pool_destroy(&m->pool);
     free(m->inv_freq_full);
